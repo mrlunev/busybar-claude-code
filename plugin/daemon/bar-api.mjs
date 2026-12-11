@@ -8,6 +8,7 @@
 // and busy-cli's `app install` (stage, then install with the key it returns). No dependencies; Node 20+.
 
 import { readFile } from "node:fs/promises";
+import http from "node:http";
 import path from "node:path";
 
 /** Small reads. The bar answers them in milliseconds; a long wait means it is not there. */
@@ -172,6 +173,38 @@ const MEANINGS = {
   "/api/apps": { 503: "the bar could not quit the app to delete it" },
 };
 
+/**
+ * One HTTP exchange over node:http, read the way curl and browsers read it. Firmware 1.5.1 answers
+ * GET /api/status/device with "Content-Length: 228" and 227 bytes of JSON; fetch throws such a reply away
+ * (UND_ERR_RES_CONTENT_LENGTH_MISMATCH), so setup found no bar on the cable. This keeps what arrived.
+ * Resolves to { status, statusText, ok, text() } like a fetch Response; rejects only when no reply came.
+ */
+function send(url, { method, headers, body, timeoutMs }) {
+  const signal = AbortSignal.timeout(timeoutMs);
+  const payload = body == null ? null : Buffer.from(body);
+  const sent = payload ? { ...headers, "Content-Length": String(payload.length) } : headers;
+  return new Promise((resolve, reject) => {
+    const req = http.request(url, { method, headers: sent, signal }, (res) => {
+      const chunks = [];
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        const text = Buffer.concat(chunks).toString("utf8");
+        const ok = res.statusCode >= 200 && res.statusCode < 300;
+        resolve({ status: res.statusCode, statusText: res.statusMessage, ok, text: async () => text });
+      };
+      res.on("data", (chunk) => chunks.push(chunk));
+      res.on("end", finish);
+      res.on("error", finish);
+      res.on("close", finish);
+    });
+    // The timeout's own error, so why() can say "no answer within N s".
+    req.on("error", (err) => reject(signal.aborted ? signal.reason : err));
+    req.end(payload ?? undefined);
+  });
+}
+
 /** One request to the bar; resolves to the parsed JSON body (or text). Throws Error with .status on HTTP errors. */
 async function call(address, method, apiPath, { token, query, body, contentType, timeoutMs = QUICK_MS } = {}) {
   const url = new URL(apiPath, baseUrl(address));
@@ -182,7 +215,7 @@ async function call(address, method, apiPath, { token, query, body, contentType,
   let res;
   let text;
   try {
-    res = await fetch(url, { method, headers, body, signal: AbortSignal.timeout(timeoutMs) });
+    res = await send(url, { method, headers, body, timeoutMs });
     text = await res.text();
   } catch (err) {
     if (res) throw new Error(`${method} ${apiPath}: the bar closed the connection (HTTP ${res.status})`);
